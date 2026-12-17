@@ -1,9 +1,10 @@
-
 import os
 import asyncio
 import logging
 import sqlite3
+from contextlib import suppress
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, Router, F
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
@@ -11,13 +12,19 @@ from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton
 )
 
-TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.getenv("BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError("Environment variable BOT_TOKEN belum diatur.")
+
 ADMIN_IDS = {
     int(x) for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 }
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -47,27 +54,11 @@ db.commit()
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(
-                text="🔎 Cari",
-                callback_data="search"
-            ),
-            InlineKeyboardButton(
-                text="🌍 Negara",
-                callback_data="countries"
-            )
+            InlineKeyboardButton(text="🔎 Cari", callback_data="search"),
+            InlineKeyboardButton(text="🌍 Negara", callback_data="countries")
         ],
-        [
-            InlineKeyboardButton(
-                text="📂 Kategori",
-                callback_data="categories"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text="📤 Upload",
-                callback_data="upload"
-            )
-        ]
+        [InlineKeyboardButton(text="📂 Kategori", callback_data="categories")],
+        [InlineKeyboardButton(text="📤 Upload", callback_data="upload")]
     ])
 
 
@@ -115,6 +106,10 @@ async def start(message: Message):
 @router.callback_query(F.data == "age_yes")
 async def age_verify(callback: CallbackQuery):
     db.execute(
+        "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
+        (callback.from_user.id,)
+    )
+    db.execute(
         "UPDATE users SET verified=1 WHERE user_id=?",
         (callback.from_user.id,)
     )
@@ -134,7 +129,7 @@ async def search(callback: CallbackQuery):
         return
 
     await callback.message.answer(
-        "Ketik judul atau kata kunci untuk mencari katalog."
+        "Ketik /search diikuti judul atau kata kunci."
     )
     await callback.answer()
 
@@ -147,15 +142,12 @@ async def countries(callback: CallbackQuery):
 
     rows = db.execute(
         "SELECT DISTINCT country FROM videos "
-        "WHERE approved=1"
+        "WHERE approved=1 AND country IS NOT NULL ORDER BY country"
     ).fetchall()
 
     text = "🌍 DAFTAR NEGARA\n\n"
     text += "\n".join("• " + row[0] for row in rows)
-
-    await callback.message.answer(
-        text if rows else "Belum ada katalog."
-    )
+    await callback.message.answer(text if rows else "Belum ada katalog.")
     await callback.answer()
 
 
@@ -167,15 +159,12 @@ async def categories(callback: CallbackQuery):
 
     rows = db.execute(
         "SELECT DISTINCT category FROM videos "
-        "WHERE approved=1"
+        "WHERE approved=1 AND category IS NOT NULL ORDER BY category"
     ).fetchall()
 
     text = "📂 KATEGORI\n\n"
     text += "\n".join("• " + row[0] for row in rows)
-
-    await callback.message.answer(
-        text if rows else "Belum ada kategori."
-    )
+    await callback.message.answer(text if rows else "Belum ada kategori.")
     await callback.answer()
 
 
@@ -185,7 +174,6 @@ async def command_search(message: Message):
         return
 
     keyword = message.text.partition(" ")[2].strip()
-
     if not keyword:
         await message.answer("Contoh: /search judul")
         return
@@ -205,9 +193,7 @@ async def command_search(message: Message):
 
     for title, country, category in rows:
         await message.answer(
-            f"🎬 {title}\n"
-            f"🌍 {country}\n"
-            f"📂 {category}"
+            f"🎬 {title}\n🌍 {country or '-'}\n📂 {category or '-'}"
         )
 
 
@@ -216,18 +202,11 @@ async def stats(message: Message):
     if message.from_user.id not in ADMIN_IDS:
         return
 
-    users = db.execute(
-        "SELECT COUNT(*) FROM users"
-    ).fetchone()[0]
-
-    videos = db.execute(
-        "SELECT COUNT(*) FROM videos"
-    ).fetchone()[0]
+    users = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    videos = db.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
 
     await message.answer(
-        f"📊 STATISTIK\n"
-        f"Pengguna: {users}\n"
-        f"Katalog: {videos}"
+        f"📊 STATISTIK\nPengguna: {users}\nKatalog: {videos}"
     )
 
 
@@ -237,14 +216,40 @@ async def fallback(message: Message):
         return
 
     await message.answer(
-        "Gunakan menu utama atau perintah /search."
+        "Gunakan menu utama atau perintah /search kata kunci."
     )
 
 
+async def health(request):
+    return web.json_response({
+        "status": "ok",
+        "service": "world-video-bot"
+    })
+
+
 async def main():
-    await bot.delete_webhook(drop_pending_updates=True)
-    logging.info("WORLD VIDEO BOT aktif")
-    await dp.start_polling(bot)
+    port = int(os.getenv("PORT", "10000"))
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    logging.info("HTTP health server berjalan pada port %s", port)
+
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        logging.info("WORLD VIDEO BOT aktif; memulai Telegram polling")
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
+        with suppress(Exception):
+            await bot.session.close()
+        db.close()
 
 
 if __name__ == "__main__":
